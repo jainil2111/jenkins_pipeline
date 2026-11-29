@@ -103,11 +103,28 @@
       ansible.builtin.shell: echo 'man-db man-db/auto-update boolean false' | debconf-set-selections
       changed_when: false
 
+    - name: apt - use IPv4 only (this network's IPv6 does not reach the internet, apt would hang on it)
+      ansible.builtin.copy:
+        dest: /etc/apt/apt.conf.d/99force-ipv4
+        content: "Acquire::ForceIPv4 \"true\";\n"
+        mode: "0644"
+
     - name: Add the lab apt repo (your own packages)
       ansible.builtin.copy:
         dest: /etc/apt/sources.list.d/wazuh-lab.list
         content: "deb [trusted=yes] {{ lab_repo_url }}/ ./\n"
         mode: "0644"
+
+    # Only the lab repo needs a fresh index (new Wazuh debs). Ubuntu's mirrors are NOT contacted, so their
+    # outages or slowness can't hang a deploy; Ubuntu's existing package lists are kept (List-Cleanup=0)
+    - name: Refresh the package list of the lab repo only
+      ansible.builtin.command: >-
+        apt-get update
+        -o Dir::Etc::sourcelist=sources.list.d/wazuh-lab.list
+        -o Dir::Etc::sourceparts=-
+        -o APT::Get::List-Cleanup=0
+      environment: "{{ apt_env }}"
+      changed_when: false
 
     # ------------------------------------------------------------------ 2. downloads (background) + installs
     - name: Create the download folder
@@ -123,26 +140,33 @@
         get() { curl -fsSL --retry 3 --connect-timeout 15 -o "$2.tmp" "$1" && mv "$2.tmp" "$2"; }
         [ -s filebeat.deb ]       || get "{{ filebeat_deb_url }}"    filebeat.deb
         [ -s filebeat-module.tgz ] || get "{{ filebeat_module_url }}" filebeat-module.tgz
-        get "{{ filebeat_yml_url }}" filebeat.yml
+        # Refreshed every deploy, but if the internet is unreachable the copy from the last deploy is reused
+        if ! get "{{ filebeat_yml_url }}" filebeat.yml; then
+          if [ ! -s filebeat.yml ]; then echo "filebeat.yml: download failed and no previous copy"; exit 1; fi
+          echo "filebeat.yml: download failed, reusing the previous copy"
+        fi
         if get "{{ wazuh_template_url | default(wazuh_template_fallback_url) }}" wazuh-template.json; then
           echo "fork (pinned commit)" > template.source
-        else
-          get "{{ wazuh_template_fallback_url }}" wazuh-template.json
+        elif get "{{ wazuh_template_fallback_url }}" wazuh-template.json; then
           echo "official v4.14.10 fallback" > template.source
+        else
+          if [ ! -s wazuh-template.json ]; then echo "template: downloads failed and no previous copy"; exit 1; fi
+          echo "template: downloads failed, reusing the copy from the previous deploy" | tee -a template.source
         fi
       async: 900
       poll: 0
       register: downloads
 
-    - name: Install prerequisites
+    - name: Install prerequisites (already present on the lab VMs - no Ubuntu mirror refresh)
       ansible.builtin.apt:
+        update_cache: false        # never refresh Ubuntu's mirrors (lab repo is refreshed above)
         name: [tar, curl, libcap2-bin, debconf, adduser, procps]
         state: present
-        update_cache: true
       environment: "{{ apt_env }}"
 
     - name: Install wazuh-indexer, wazuh-manager and wazuh-dashboard from the lab repo (one transaction)
       ansible.builtin.apt:
+        update_cache: false        # never refresh Ubuntu's mirrors (lab repo is refreshed above)
         name: [wazuh-indexer, wazuh-manager, wazuh-dashboard]
         state: latest
       environment: "{{ apt_env }}"
@@ -157,6 +181,7 @@
 
     - name: Install Filebeat
       ansible.builtin.apt:
+        update_cache: false        # never refresh Ubuntu's mirrors (lab repo is refreshed above)
         deb: "{{ staging }}/filebeat.deb"
       environment: "{{ apt_env }}"
 

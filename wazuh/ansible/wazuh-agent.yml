@@ -46,9 +46,22 @@
         content: "deb [trusted=yes] {{ lab_repo_url }}/ ./\n"
         mode: "0644"
 
-    - name: Refresh apt cache
-      ansible.builtin.apt:
-        update_cache: true
+    - name: apt - use IPv4 only (this network's IPv6 does not reach the internet, apt would hang on it)
+      ansible.builtin.copy:
+        dest: /etc/apt/apt.conf.d/99force-ipv4
+        content: "Acquire::ForceIPv4 \"true\";\n"
+        mode: "0644"
+
+    # Only the lab repo needs a fresh index; Ubuntu's mirrors are NOT contacted (their outages can't hang
+    # a deploy) and Ubuntu's existing package lists are kept (List-Cleanup=0)
+    - name: Refresh the package list of the lab repo only
+      ansible.builtin.command: >-
+        apt-get update
+        -o Dir::Etc::sourcelist=sources.list.d/wazuh-lab.list
+        -o Dir::Etc::sourceparts=-
+        -o APT::Get::List-Cleanup=0
+      environment: "{{ apt_env }}"
+      changed_when: false
 
     - name: Find newest wazuh-agent in the lab repo
       ansible.builtin.shell: >
@@ -69,6 +82,7 @@
 
     - name: Install YOUR wazuh-agent {{ lab_agent.stdout }}
       ansible.builtin.apt:
+        update_cache: false        # never refresh Ubuntu's mirrors (lab repo is refreshed above)
         name: "wazuh-agent={{ lab_agent.stdout }}"
         state: present
         allow_downgrade: true
