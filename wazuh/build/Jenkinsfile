@@ -59,9 +59,10 @@ pipeline {
         stage('Prepare output') {
             steps {
                 // Old packages may be root-owned (written by containers); remove them via a container
+                // (a container start costs ~1 min on this VM, so only use one when plain rm is not allowed)
                 sh '''
                     mkdir -p "$OUT"
-                    docker run --rm -v "$OUT:/out" debian:12-slim sh -c 'rm -rf /out/*'
+                    rm -rf "$OUT"/* 2>/dev/null || docker run --rm -v "$OUT:/out" debian:12-slim sh -c 'rm -rf /out/*'
                 '''
             }
         }
@@ -71,6 +72,14 @@ pipeline {
             steps {
                 sh '''
                     set -e
+                    # Nothing to compile when every requested package is already cached for this commit
+                    KEY="$(cat "$WORKSPACE/wazuh.sha")"
+                    NEED=0
+                    [ -z "$WAZUH_REF" ] || NEED=1
+                    if [ "$BUILD_AGENT" = "true" ]   && ! bash "$CACHE_SH" has wazuh-agent   "$KEY"; then NEED=1; fi
+                    if [ "$BUILD_MANAGER" = "true" ] && ! bash "$CACHE_SH" has wazuh-manager "$KEY"; then NEED=1; fi
+                    if [ "$NEED" = "0" ]; then echo "agent/manager packages for $(echo "$KEY" | cut -c1-10) are cached: source not needed"; exit 0; fi
+
                     mkdir -p "$SRC/wazuh" && cd "$SRC/wazuh"
                     [ -d .git ] || { git init --quiet && git remote add origin "$(cat "$WORKSPACE/wazuh.url")"; }
                     git remote set-url origin "$(cat "$WORKSPACE/wazuh.url")"
@@ -184,7 +193,7 @@ pipeline {
                     DASHBOARD_REF="$DSHA" \
                     PLUGINS_REF="$PSHA" \
                     SECURITY_REF="$SSHA" \
-                    WORKDIR="$D" OUT="$OUT" REVISION="$BUILD_NUMBER" SKIP_PLATFORM="$SKIP" \
+                    WORKDIR="$D" OUT="$OUT" REVISION="$BUILD_NUMBER" SKIP_PLATFORM="$SKIP" FORCE_REBUILD="$FORCE_REBUILD" \
                     bash wazuh/build/scripts/build-dashboard.sh
 
                     echo "$DSHA" > "$D/.platform-sha"
@@ -198,7 +207,9 @@ pipeline {
                 sh '''
                     set -e
                     # Hand files back to the build user, drop debug packages unless asked, write fresh checksums
-                    docker run --rm -v "$OUT:/out" debian:12-slim chown -R "$(id -u):$(id -g)" /out
+                    if find "$OUT" -mindepth 1 ! -user "$(id -u)" -print -quit | grep -q .; then
+                        docker run --rm -v "$OUT:/out" debian:12-slim chown -R "$(id -u):$(id -g)" /out
+                    fi
                     cd "$OUT"
                     [ "$KEEP_DEBUG" = "true" ] || rm -f *-dbg_*.deb
                     rm -f *.sha512
@@ -228,7 +239,7 @@ pipeline {
                     // Only call archiveArtifacts when there is something to archive: with zero matches Jenkins
                     // walks the whole workspace (node_modules, Gradle caches...) which took 18+ minutes
                     if (env.NEW_PKGS != '0') {
-                        archiveArtifacts artifacts: 'out/*.deb, out/*.sha512', fingerprint: true
+                        archiveArtifacts artifacts: 'out/*.deb, out/*.sha512', fingerprint: false
                     }
                 }
             }
@@ -237,18 +248,35 @@ pipeline {
         stage('Publish to repo') {
             when { expression { params.PUBLISH && env.NEW_PKGS != '0' } }
             agent { label 'built-in' }      // the Jenkins VM, where /srv/wazuh-repo lives
+            options { skipDefaultCheckout() }   // this stage needs no files from the repo
             environment {
                 REPO = '/srv/wazuh-repo'
                 KEEP = '3'                  // versions to keep per package (indexer alone is ~835 MB each)
             }
             steps {
-                sh 'rm -rf pub'
-                unarchive mapping: ['out/': 'pub/']
+                script {
+                    // The packages were just archived on this machine: hard-link them from the build's archive
+                    // folder instead of copying them again (falls back to unarchive if they are stored elsewhere)
+                    env.PUB_DIR = sh(returnStdout: true, script: '''
+                        A="$JENKINS_HOME/jobs/$(echo "$JOB_NAME" | sed 's#/#/jobs/#g')/builds/$BUILD_NUMBER/archive/out"
+                        if ls "$A"/*.deb >/dev/null 2>&1; then echo "$A"; fi
+                    ''').trim()
+                    if (!env.PUB_DIR) {
+                        sh 'rm -rf pub'
+                        unarchive mapping: ['out/': 'pub/']
+                        env.PUB_DIR = "${env.WORKSPACE}/pub/out"
+                    }
+                }
                 sh '''
                     set -e
-                    cd pub
-                    for f in $(find . -name '*.sha512'); do (cd "$(dirname "$f")" && sha512sum -c "$(basename "$f")"); done
-                    find . -name '*.deb' -exec cp -v {} "$REPO/pool/" \\;
+                    cd "$PUB_DIR"
+                    echo "Publishing from $PUB_DIR"
+                    for f in *.sha512; do sha512sum -c "$f"; done
+                    for f in *.deb; do
+                        [ "$f" -ef "$REPO/pool/$f" ] || ln -f "$f" "$REPO/pool/$f" 2>/dev/null || cp -f "$f" "$REPO/pool/$f"
+                        chmod 0644 "$REPO/pool/$f"
+                        echo "published $f"
+                    done
 
                     cd "$REPO"
                     # Keep only the newest $KEEP versions of each package
@@ -257,7 +285,15 @@ pipeline {
                     done
 
                     # Rebuild the apt index
-                    dpkg-scanpackages --multiversion pool /dev/null 2>/dev/null > Packages
+                    # apt-ftparchive keeps a checksum cache, so only NEW debs are read (dpkg-scanpackages
+                    # re-hashed every deb in the pool, ~3.5 GB, which took 13 min on this VM)
+                    if command -v apt-ftparchive >/dev/null; then
+                        mkdir -p "$HOME/.cache"
+                        apt-ftparchive --db "$HOME/.cache/wazuh-repo-packages.db" packages pool > Packages.new
+                    else
+                        dpkg-scanpackages --multiversion pool /dev/null 2>/dev/null > Packages.new
+                    fi
+                    mv -f Packages.new Packages
                     gzip -9c Packages > Packages.gz
                     echo "Repo now contains:"
                     grep -E '^(Package|Version):' Packages | paste - -
@@ -273,8 +309,11 @@ pipeline {
         always {
             // Free space on the build VM (packages are now in Jenkins); make sure indexer containers are stopped
             sh '''
-                docker run --rm -v "$OUT:/out" debian:12-slim sh -c "rm -rf /out/*" || true
-                if [ -d "$SRC/wazuh-indexer/docker/ci" ]; then (cd "$SRC/wazuh-indexer/docker/ci" && bash ./ci.sh stop) || true; fi
+                rm -rf "$OUT"/* 2>/dev/null || docker run --rm -v "$OUT:/out" debian:12-slim sh -c "rm -rf /out/*" || true
+                # (only when its containers are actually running: "ci.sh stop" takes ~3 min even then)
+                if [ -d "$SRC/wazuh-indexer/docker/ci" ] && docker ps -q --filter name=wi- | grep -q .; then
+                    (cd "$SRC/wazuh-indexer/docker/ci" && bash ./ci.sh stop) || true
+                fi
             '''
         }
     }

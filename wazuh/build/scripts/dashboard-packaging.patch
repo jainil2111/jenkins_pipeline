@@ -1,0 +1,193 @@
+diff --git a/dev-tools/build-packages/base/base-builder.sh b/dev-tools/build-packages/base/base-builder.sh
+index 036c315..25cb9c9 100755
+--- a/dev-tools/build-packages/base/base-builder.sh
++++ b/dev-tools/build-packages/base/base-builder.sh
+@@ -84,8 +84,8 @@ log
+ tar -zxf $wzd_package_name
+ directory_name=$(ls -td */ | head -1)
+ cd $directory_name
+-plugins=$(ls $tmp_dir/applications)' '$(cat $current_path/plugins)
+-for plugin in $plugins; do
++install_plugin() {
++  local plugin=$1 install
+   if [[ $plugin =~ .*\.zip ]]; then
+     install="file://${tmp_dir}/applications/${plugin}"
+   else
+@@ -98,6 +98,26 @@ for plugin in $plugins; do
+   fi
+   log "Plugin ${plugin} installed successfully"
+   log
++}
++
++# Lab: the Wazuh zips are always installed fresh
++for plugin in $(ls $tmp_dir/applications); do
++  install_plugin "$plugin"
++done
++
++# Lab: the OpenSearch plugins (downloaded, then patched below) only change with the platform,
++# so they are restored from /plugin-cache when a copy for this key exists
++os_plugins_cache=""
++if [ -n "${LAB_OS_PLUGINS_KEY:-}" ] && [ -d /plugin-cache ]; then
++  os_plugins_cache="/plugin-cache/${LAB_OS_PLUGINS_KEY}.tar"
++fi
++if [ -n "$os_plugins_cache" ] && [ -f "$os_plugins_cache" ]; then
++  log "Restoring OpenSearch plugins from cache ($LAB_OS_PLUGINS_KEY)"
++  tar -xf "$os_plugins_cache" -C plugins
++else
++plugins_before=$(ls plugins | sort)
++for plugin in $(cat $current_path/plugins); do
++  install_plugin "$plugin"
+ done
+ 
+ log
+@@ -145,6 +165,18 @@ for value in "${files_to_recreate[@]}"; do
+   brotli -c -q 11 -f "$value" >"$value.br"
+ done
+ 
++# Lab: store the installed + patched OpenSearch plugins for the next build
++if [ -n "$os_plugins_cache" ]; then
++  new_plugins=$(comm -13 <(echo "$plugins_before") <(ls plugins | sort))
++  if [ "$(echo "$new_plugins" | wc -w)" = "$(cat $current_path/plugins | wc -w)" ]; then
++    tar -cf "$os_plugins_cache.tmp" -C plugins $new_plugins && mv -f "$os_plugins_cache.tmp" "$os_plugins_cache"
++    log "Stored OpenSearch plugins in cache ($LAB_OS_PLUGINS_KEY): $(echo $new_plugins)"
++  else
++    echo "Not caching OpenSearch plugins: unexpected plugin folders: $(echo $new_plugins)"
++  fi
++fi
++fi
++
+ log
+ log "Adding configuration files"
+ log
+@@ -166,6 +198,7 @@ log
+ 
+ mkdir -p $out_dir
+ cp ${current_path}/VERSION.json .
+-tar -czf $out_dir/wazuh-dashboard-$version-$revision-linux-$architecture.tar.gz *
++# Lab: no compression - the deb step unpacks this right away (the name is kept for the next step)
++tar -cf $out_dir/wazuh-dashboard-$version-$revision-linux-$architecture.tar.gz *
+ 
+ log Done!
+diff --git a/dev-tools/build-packages/build-packages.sh b/dev-tools/build-packages/build-packages.sh
+index 1b119d4..a9e8ea0 100755
+--- a/dev-tools/build-packages/build-packages.sh
++++ b/dev-tools/build-packages/build-packages.sh
+@@ -125,7 +125,13 @@ build_tar() {
+   cp ./plugins ${dockerfile_path}
+   cp ${root_dir}/VERSION.json ${dockerfile_path}
+   run_with_retry docker build -t "${container_name}" "${dockerfile_path}" || return 1
+-  run_with_retry docker run -t --rm -v "${tmp_dir}/:/tmp:Z" -v "${output_dir}/:/output:Z" \
++  # Lab: optional cache of the 7 installed OpenSearch plugins (they only change with the platform)
++  lab_cache=()
++  if [ -n "${LAB_OS_PLUGINS_CACHE}" ] && [ -n "${LAB_OS_PLUGINS_KEY}" ]; then
++    mkdir -p "${LAB_OS_PLUGINS_CACHE}"
++    lab_cache=(-v "${LAB_OS_PLUGINS_CACHE}/:/plugin-cache" -e "LAB_OS_PLUGINS_KEY=${LAB_OS_PLUGINS_KEY}")
++  fi
++  run_with_retry docker run -t --rm -v "${tmp_dir}/:/tmp:Z" -v "${output_dir}/:/output:Z" "${lab_cache[@]}" \
+     "${container_name}" "${version}" "${revision}" "${architecture}" "${verbose}" || return 1
+   cd ..
+ }
+diff --git a/dev-tools/build-packages/deb/Docker/Dockerfile b/dev-tools/build-packages/deb/Docker/Dockerfile
+index dbdc3f2..d745d67 100644
+--- a/dev-tools/build-packages/deb/Docker/Dockerfile
++++ b/dev-tools/build-packages/deb/Docker/Dockerfile
+@@ -6,7 +6,7 @@ ENV DEBIAN_FRONTEND=noninteractive
+ RUN apt-get update && apt-get install -y --allow-change-held-packages apt-utils && \
+     apt-get install -y --allow-change-held-packages \
+     curl sudo wget expect gnupg build-essential \
+-    devscripts equivs selinux-basics procps gawk jq
++    devscripts equivs selinux-basics procps gawk jq debhelper
+ 
+ # Add the script to build the Debian package
+ ADD deb-builder.sh /usr/local/bin/builder
+diff --git a/dev-tools/build-packages/deb/deb-builder.sh b/dev-tools/build-packages/deb/deb-builder.sh
+index faef844..068e69f 100755
+--- a/dev-tools/build-packages/deb/deb-builder.sh
++++ b/dev-tools/build-packages/deb/deb-builder.sh
+@@ -52,21 +52,23 @@ clean() {
+ mkdir -p ${tmp_dir}/wazuh-dashboard-base
+ cd ${tmp_dir}/wazuh-dashboard-base
+ log "Extracting base tar.gz..."
+-tar -zxf ${out_dir}/wazuh-dashboard-$version-$revision-linux-$architecture.tar.gz
++# Lab: plain tar from the base step (-xf detects the format)
++tar -xf ${out_dir}/wazuh-dashboard-$version-$revision-linux-$architecture.tar.gz
+ log "Preparing the package..."
+ jq '.wazuh.revision="'${revision}'"' package.json > pkgtmp.json && mv pkgtmp.json package.json
+ cp $config_path/* .
+ jq '.version="'${version}'"' VERSION.json > VERSION.tmp && mv VERSION.tmp VERSION.json
+ jq '.commit="'${commit_sha}'"' VERSION.json > VERSION.tmp && mv VERSION.tmp VERSION.json
+ cd ..
+-tar -czf wazuh-dashboard.tar.gz wazuh-dashboard-base
++# Lab: no re-pack; debian/rules moves /tmp/wazuh-dashboard-base into place instead
+ 
+ log "Setting up parameters"
+ if [ "${architecture}" = "x64" ]; then
+   architecture="amd64"
+ fi
+ # Build directories
+-build_dir=/build
++# Lab: build inside /tmp (same mount as wazuh-dashboard-base) so the moves are instant renames
++build_dir=/tmp/build
+ pkg_name="${target}-${version}"
+ pkg_path="${build_dir}/${target}"
+ source_dir="${pkg_path}/${pkg_name}"
+diff --git a/dev-tools/build-packages/deb/debian/rules b/dev-tools/build-packages/deb/debian/rules
+index fbccbce..f4d2885 100644
+--- a/dev-tools/build-packages/deb/debian/rules
++++ b/dev-tools/build-packages/deb/debian/rules
+@@ -52,12 +52,11 @@ override_dh_auto_install:
+ # -----------------------------------------------------------------------------
+ 
+ override_dh_install:
+-	cp /tmp/$(DASHBOARD_FILE) ./
+ 
+ 	groupadd $(GROUP)
+ 	useradd -g $(GROUP) $(USER)
+ 
+-	tar -xf $(DASHBOARD_FILE)
++	mv /tmp/wazuh-dashboard-base ./
+ 	sed -i 's/OSD_NODE_OPTS_PREFIX/OSD_PATH_CONF="\/etc\/wazuh-dashboard" OSD_NODE_OPTS_PREFIX/g' "wazuh-dashboard-base/bin/opensearch-dashboards"
+ 	sed -i 's/OSD_USE_NODE_JS_FILE_PATH/OSD_PATH_CONF="\/etc\/wazuh-dashboard" OSD_USE_NODE_JS_FILE_PATH/g' "wazuh-dashboard-base/bin/opensearch-dashboards-keystore"
+ 
+@@ -82,7 +81,7 @@ override_dh_install:
+ 	chown -R $(USER):$(GROUP) $(TARGET_DIR)$(INSTALLATION_DIR)
+ 	chown -R $(USER):$(GROUP) $(TARGET_DIR)$(CONFIG_DIR)
+ 
+-	find $(TARGET_DIR)$(INSTALLATION_DIR)/plugins/wazuh/ -exec chown $(USER):$(GROUP) {} \;
++	find $(TARGET_DIR)$(INSTALLATION_DIR)/plugins/wazuh/ -exec chown $(USER):$(GROUP) {} +
+ 
+ # -----------------------------------------------------------------------------
+ 
+@@ -101,16 +100,26 @@ override_dh_fixperms:
+ 	chmod 640 "$(TARGET_DIR)$(CONFIG_DIR)"/opensearch_dashboards.yml
+ 	chmod 640 "$(TARGET_DIR)$(CONFIG_DIR)"/node.options
+ 	chmod 644 $(TARGET_DIR)/etc/systemd/system/wazuh-dashboard.service
+-	find "$(TARGET_DIR)$(INSTALLATION_DIR)" -type d -exec chmod 750 {} \;
+-	find "$(TARGET_DIR)$(INSTALLATION_DIR)" -type f -perm 644 -exec chmod 640 {} \;
+-	find "$(TARGET_DIR)$(INSTALLATION_DIR)" -type f -perm 755 -exec chmod 750 {} \;
+-	find "$(TARGET_DIR)$(INSTALLATION_DIR)" -type f -perm 744 -exec chmod 740 {} \;
++	find "$(TARGET_DIR)$(INSTALLATION_DIR)" -type d -exec chmod 750 {} +
++	find "$(TARGET_DIR)$(INSTALLATION_DIR)" -type f -perm 644 -exec chmod 640 {} +
++	find "$(TARGET_DIR)$(INSTALLATION_DIR)" -type f -perm 755 -exec chmod 750 {} +
++	find "$(TARGET_DIR)$(INSTALLATION_DIR)" -type f -perm 744 -exec chmod 740 {} +
+ 
+ # -----------------------------------------------------------------------------
+ 
++# Lab: skip stripping, debug-info compression and timestamp normalising (~10 min, not needed in the lab)
+ override_dh_strip:
+-	dh_strip --no-automatic-dbgsym -XlibGLESv2.so -XlibEGL.so
++
++override_dh_dwz:
++
++override_dh_strip_nondeterminism:
++
++# -----------------------------------------------------------------------------
++
++# Lab: fast xz level (~8x faster than the default, deb ~35% bigger)
++override_dh_builddeb:
++	dh_builddeb -- -Zxz -z1
+ 
+ # -----------------------------------------------------------------------------
+ 
+-.PHONY: override_dh_strip override_dh_auto_clean override_dh_auto_build override_dh_auto_configure
++.PHONY: override_dh_strip override_dh_dwz override_dh_strip_nondeterminism override_dh_builddeb override_dh_auto_clean override_dh_auto_build override_dh_auto_configure

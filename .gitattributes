@@ -1,3 +1,4 @@
 *.sh        text eol=lf
 Jenkinsfile text eol=lf
 *.yml       text eol=lf
+*.patch     text eol=lf

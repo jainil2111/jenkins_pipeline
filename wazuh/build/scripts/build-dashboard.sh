@@ -13,7 +13,20 @@
 #   REVISION       package revision                           (default 1)
 #   CLEAN          1 = wipe untracked files incl. node_modules before building (slow, fully fresh)
 #   SKIP_PLATFORM  1 = reuse an existing target/opensearch-dashboards-*.tar.gz (skip step 3a, saves ~1h)
+#   FORCE_REBUILD  true = ignore the plugin caches below and rebuild everything (they are refreshed)
+#   CACHE_DIR      where built plugin zips + installed OpenSearch plugins are cached (default $WORKDIR/.cache)
+#
+# Speed-ups (lab only, your forks are not changed):
+#   - a repo already at the requested commit is not fetched again
+#   - each plugin zip (security, wazuh-core, wazuh-check-updates, main) is cached by the commits it
+#     depends on, so only changed plugins are rebuilt; plugin node_modules are kept between builds
+#   - dashboard-packaging.patch is applied to the packaging scripts at build time: no repeated
+#     compress/extract of the whole tree, OpenSearch plugins cached, no strip/dwz/timestamp
+#     normalising, fast xz level for the .deb
 set -euo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+PATCH="$SCRIPT_DIR/dashboard-packaging.patch"
 
 GH="${GH:-https://github.com/jainil2111}"
 DASHBOARD_REF="${DASHBOARD_REF:-v4.14.10}"
@@ -24,6 +37,9 @@ OUT="${OUT:-$WORKDIR/out}"
 REVISION="${REVISION:-1}"
 CLEAN="${CLEAN:-0}"
 SKIP_PLATFORM="${SKIP_PLATFORM:-0}"
+FORCE_REBUILD="${FORCE_REBUILD:-false}"
+CACHE_DIR="${CACHE_DIR:-$WORKDIR/.cache}"
+RECIPE=1          # bump to invalidate all plugin caches after changing how plugins are built
 
 DASH="$WORKDIR/wazuh-dashboard"
 PLUGINS_SRC="$WORKDIR/wazuh-dashboard-plugins"
@@ -31,7 +47,12 @@ SECURITY_SRC="$WORKDIR/wazuh-security-dashboards-plugin"
 PKG="$WORKDIR/packages"
 YARN_CACHE="$HOME/.cache/yarn-dashboard"
 
-step() { echo; echo "=== $* ==="; }
+# step "<name>": print a header, and how long the previous step took
+STEP_NAME="" STEP_T=$SECONDS
+took() { [ -z "$STEP_NAME" ] || printf -- '--- took %dm%02ds: %s\n' $(( (SECONDS-STEP_T)/60 )) $(( (SECONDS-STEP_T)%60 )) "$STEP_NAME"; }
+step() { took; STEP_NAME="$*"; STEP_T=$SECONDS; echo; echo "=== $* ==="; }
+trap 'took; echo "=== total $((SECONDS/60))m$((SECONDS%60))s ==="' EXIT
+h() { sha256sum | cut -c1-16; }      # short hash of stdin, for cache keys
 
 # fetch <repo-name> <ref> <dir>: shallow-fetch exactly one ref into <dir>
 fetch() {
@@ -39,12 +60,18 @@ fetch() {
     mkdir -p "$dir"
     # Check for $dir/.git itself: "git rev-parse" would also find a PARENT repo (e.g. the Jenkins workspace)
     [ -d "$dir/.git" ] || git -C "$dir" init --quiet
-    git -C "$dir" remote remove origin 2>/dev/null || true
-    git -C "$dir" remote add origin "$GH/$repo.git"
-    git -C "$dir" fetch --quiet --depth 1 origin "$ref"
-    git -C "$dir" checkout --quiet --force FETCH_HEAD
+    if [[ $ref =~ ^[0-9a-f]{40}$ ]] && [ "$(git -C "$dir" rev-parse -q --verify HEAD 2>/dev/null || true)" = "$ref" ]; then
+        # Already at this exact commit: only undo local edits (e.g. the packaging patch of the last run)
+        git -C "$dir" reset --quiet --hard
+        echo "$repo @ ${ref:0:7}  (already checked out, not fetched)"
+    else
+        git -C "$dir" remote remove origin 2>/dev/null || true
+        git -C "$dir" remote add origin "$GH/$repo.git"
+        git -C "$dir" fetch --quiet --depth 1 origin "$ref"
+        git -C "$dir" checkout --quiet --force FETCH_HEAD
+        echo "$repo @ $(git -C "$dir" rev-parse --short HEAD)  (ref: $ref)"
+    fi
     if [ "$CLEAN" = "1" ]; then git -C "$dir" clean -fdxq; fi
-    echo "$repo @ $(git -C "$dir" rev-parse --short HEAD)  (ref: $ref)"
 }
 
 step "1. Fetch sources from $GH"
@@ -61,7 +88,12 @@ else
     rm -rf "$DASH/target"
 fi
 for p in main wazuh-core wazuh-check-updates wazuh-security-dashboards-plugin; do
-    rm -rf "$DASH/plugins/$p"
+    if [ "$SKIP_PLATFORM" = "1" ] && [ "$CLEAN" != "1" ] && [ -d "$DASH/plugins/$p/node_modules" ]; then
+        # No bootstrap this time: keep node_modules so "yarn" only has to check it
+        find "$DASH/plugins/$p" -mindepth 1 -maxdepth 1 ! -name node_modules -exec rm -rf {} +
+    else
+        rm -rf "$DASH/plugins/$p"
+    fi
 done
 NODE="$(cat "$DASH/.nvmrc")"
 OSD_VERSION="$(grep -m1 '"version"' "$DASH/package.json" | sed -E 's/.*"version": *"([^"]+)".*/\1/')"
@@ -105,13 +137,58 @@ fi
 
 step "3b. Place your plugins inside wazuh-dashboard/plugins"
 for p in main wazuh-core wazuh-check-updates; do
-    cp -a "$PLUGINS_SRC/plugins/$p" "$DASH/plugins/$p"
+    mkdir -p "$DASH/plugins/$p" && cp -a "$PLUGINS_SRC/plugins/$p/." "$DASH/plugins/$p/"
 done
-cp -a "$SECURITY_SRC" "$DASH/plugins/wazuh-security-dashboards-plugin"
+mkdir -p "$DASH/plugins/wazuh-security-dashboards-plugin"
+cp -a "$SECURITY_SRC/." "$DASH/plugins/wazuh-security-dashboards-plugin/"
 
-step "3c. Build the security plugin and the Wazuh plugins"
-run_node "(cd plugins/wazuh-security-dashboards-plugin && yarn && yarn build)
-          for p in main wazuh-core wazuh-check-updates; do (cd plugins/\$p && yarn && yarn build); done"
+step "3c. Build the security plugin and the Wazuh plugins (only those that changed)"
+# Cache key of each plugin zip = everything it is built from: the platform (wazuh-dashboard commit,
+# Node, OSD version) + its own source + the plugins it imports (main -> core + check-updates,
+# check-updates -> core) + the top-level files of the plugins repo
+PLUG_CACHE="$CACHE_DIR/plugins"
+BASE_KEY="r$RECIPE $(git -C "$DASH" rev-parse HEAD) node$NODE osd$OSD_VERSION"
+ptree() { git -C "$PLUGINS_SRC" rev-parse "HEAD:plugins/$1"; }
+PROOT="$(git -C "$PLUGINS_SRC" ls-tree HEAD | grep -v $'\tplugins$' | h)"
+declare -A KEY ZIP
+KEY[wazuh-security-dashboards-plugin]="$(echo "$BASE_KEY $(git -C "$SECURITY_SRC" rev-parse HEAD)" | h)"
+KEY[wazuh-core]="$(echo "$BASE_KEY $PROOT $(ptree wazuh-core)" | h)"
+KEY[wazuh-check-updates]="$(echo "$BASE_KEY $PROOT $(ptree wazuh-core) $(ptree wazuh-check-updates)" | h)"
+KEY[main]="$(echo "$BASE_KEY $PROOT $(ptree wazuh-core) $(ptree wazuh-check-updates) $(ptree main)" | h)"
+ZIP[wazuh-security-dashboards-plugin]='security-dashboards-*.zip'
+ZIP[wazuh-core]='wazuhCore-*.zip'
+ZIP[wazuh-check-updates]='wazuhCheckUpdates-*.zip'
+ZIP[main]='wazuh-*.zip'
+PLUGIN_ORDER="wazuh-security-dashboards-plugin wazuh-core wazuh-check-updates main"
+
+TODO=""
+for p in $PLUGIN_ORDER; do
+    c="$PLUG_CACHE/$p/${KEY[$p]}"
+    if [ "$FORCE_REBUILD" != "true" ] && [ -f "$c/.complete" ] && compgen -G "$c/${ZIP[$p]}" >/dev/null; then
+        mkdir -p "$DASH/plugins/$p/build"
+        cp "$c"/${ZIP[$p]} "$DASH/plugins/$p/build/"
+        touch "$c"
+        echo "[cache] $p: HIT (${KEY[$p]}) - not rebuilt"
+    else
+        TODO="$TODO $p"
+        echo "[cache] $p: miss (${KEY[$p]}) - building"
+    fi
+done
+if [ -n "$TODO" ]; then
+    CMDS=""
+    for p in $TODO; do CMDS="$CMDS (cd plugins/$p && yarn && yarn build);"; done
+    run_node "$CMDS"
+    for p in $TODO; do
+        c="$PLUG_CACHE/$p/${KEY[$p]}"
+        rm -rf "$c.tmp" && mkdir -p "$c.tmp"
+        cp "$DASH/plugins/$p/build/"${ZIP[$p]} "$c.tmp/"
+        touch "$c.tmp/.complete"
+        rm -rf "$c" && mv "$c.tmp" "$c"
+        # keep the 3 most recently used versions of each plugin
+        ls -1dt "$PLUG_CACHE/$p"/*/ 2>/dev/null | tail -n +4 | xargs -r rm -rf || true
+        echo "[cache] $p: stored (${KEY[$p]})"
+    done
+fi
 
 step "4. Create the 3 zip packages"
 for z in "$DASH"/target/opensearch-dashboards-*-linux-x64.tar.gz \
@@ -122,21 +199,35 @@ for z in "$DASH"/target/opensearch-dashboards-*-linux-x64.tar.gz \
     [ -f "$z" ] || { echo "MISSING build output: $z"; exit 1; }
 done
 rm -rf "$PKG" && mkdir -p "$PKG" && cd "$PKG"
-zip -q -r -j dashboard-package.zip "$DASH"/target/opensearch-dashboards-*-linux-x64.tar.gz
-zip -q -r -j security-package.zip  "$DASH"/plugins/wazuh-security-dashboards-plugin/build/security-dashboards-*.zip
-zip -q -r -j wazuh-package.zip     "$DASH"/plugins/wazuh-check-updates/build/wazuhCheckUpdates-*.zip \
-                                   "$DASH"/plugins/main/build/wazuh-*.zip \
-                                   "$DASH"/plugins/wazuh-core/build/wazuhCore-*.zip
+# -0 = store only: the contents are already compressed (.tar.gz / .zip)
+zip -q -0 -r -j dashboard-package.zip "$DASH"/target/opensearch-dashboards-*-linux-x64.tar.gz
+zip -q -0 -r -j security-package.zip  "$DASH"/plugins/wazuh-security-dashboards-plugin/build/security-dashboards-*.zip
+zip -q -0 -r -j wazuh-package.zip     "$DASH"/plugins/wazuh-check-updates/build/wazuhCheckUpdates-*.zip \
+                                      "$DASH"/plugins/main/build/wazuh-*.zip \
+                                      "$DASH"/plugins/wazuh-core/build/wazuhCore-*.zip
 ls -lh
 
 step "5. Version stamp from your 3 commits (dashboard-plugins-security)"
 SHA="$(git -C "$DASH" rev-parse --short HEAD)-$(git -C "$PLUGINS_SRC" rev-parse --short HEAD)-$(git -C "$SECURITY_SRC" rev-parse --short HEAD)"
 echo "$SHA"
 
-step "6. Build the .deb (build-packages.sh, runs its own containers)"
+step "6. Build the .deb (build-packages.sh + lab speed patch, runs its own containers)"
+# Lab speed patch for the packaging scripts (the fetch above undoes it again on the next run)
+git -C "$DASH" apply --check "$PATCH" || { echo "dashboard-packaging.patch does not apply to wazuh-dashboard @ $(git -C "$DASH" rev-parse --short HEAD): update the patch"; exit 1; }
+git -C "$DASH" apply "$PATCH"
+echo "applied $(basename "$PATCH")"
+# Installed OpenSearch plugins only depend on the platform commit and the packaging scripts
+OSP_CACHE="$CACHE_DIR/os-plugins"
+OSP_KEY="$(echo "r$RECIPE $(git -C "$DASH" rev-parse HEAD) $(h < "$PATCH")" | h)"
+mkdir -p "$OSP_CACHE"
+if [ "$FORCE_REBUILD" = "true" ]; then rm -f "$OSP_CACHE/$OSP_KEY.tar"; fi
+if [ -f "$OSP_CACHE/$OSP_KEY.tar" ]; then touch "$OSP_CACHE/$OSP_KEY.tar"; echo "[cache] OpenSearch plugins: HIT ($OSP_KEY)"; else echo "[cache] OpenSearch plugins: miss ($OSP_KEY) - downloading"; fi
+# keep the 2 newest entries
+ls -1t "$OSP_CACHE"/*.tar 2>/dev/null | tail -n +3 | xargs -r rm -f || true
 cd "$DASH/dev-tools/build-packages"
 # previous output may be root-owned (written by containers); remove it via a container if needed
 rm -rf output 2>/dev/null || docker run --rm -v "$PWD:/x" debian:12-slim rm -rf /x/output
+LAB_OS_PLUGINS_CACHE="$OSP_CACHE" LAB_OS_PLUGINS_KEY="$OSP_KEY" \
 ./build-packages.sh --commit-sha "$SHA" -r "$REVISION" --deb \
     -a "file://$PKG/wazuh-package.zip" \
     -s "file://$PKG/security-package.zip" \
