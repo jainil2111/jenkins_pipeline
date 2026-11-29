@@ -1,0 +1,295 @@
+# Deploys the Wazuh AI triage service (repo wazuh-ai-triage) on the Wazuh server.
+# Run by the deploy-ai-triage Jenkins job, after the Wazuh server is deployed.
+#
+#   /opt/wazuh-ai-triage/releases/<version>/   code of each deployed version (last 3 kept)
+#   /opt/wazuh-ai-triage/current -> releases/<version>   what the service runs (switched atomically)
+#   /etc/wazuh-ai-triage/config.json           settings            (root:wazuh-ai-triage 0640)
+#   /etc/wazuh-ai-triage/indexer.pass          indexer password    (generated here once; never leaves the server)
+#   /etc/wazuh-ai-triage/root-ca.pem           lab CA, to verify the indexer's certificate
+#
+# Indexer access: user "ai-triage" with role "ai_triage" = read wazuh-alerts-*, manage ai-triage-* - nothing else.
+# Re-running after a CLEAN_INSTALL of the server recreates the user/role and picks up the new CA.
+#
+# Variables (passed by the Jenkins job):
+#   ai_triage_src       local checkout of the wazuh-ai-triage repo (on the Jenkins VM)
+#   ai_triage_version   release name, e.g. the short commit id
+#   triage_settings     optional overrides of the service settings, e.g. {"min_level": 10}
+---
+- name: Deploy the Wazuh AI triage service
+  hosts: wazuh_server
+  become: true
+  gather_facts: false
+
+  vars:
+    node_ip: "{{ ansible_host }}"
+    indexer_port: 9200
+    indexer_url: "https://{{ node_ip }}:{{ indexer_port }}"
+    # Indexer admin, only used here to create the service's own limited user (lab default, as in wazuh-server.yml)
+    indexer_admin_user: admin
+    indexer_admin_password: admin
+    ca_src: /etc/wazuh-indexer/certs/root-ca.pem
+    ai_triage_src: ""
+    ai_triage_version: manual
+    triage_settings: {}
+    svc_user: wazuh-ai-triage
+    app_dir: /opt/wazuh-ai-triage
+    conf_dir: /etc/wazuh-ai-triage
+    release_dir: "{{ app_dir }}/releases/{{ ai_triage_version }}"
+    keep_releases: 3
+    tarball: "/tmp/wazuh-ai-triage-{{ ai_triage_version }}.tgz"
+
+  tasks:
+    # ------------------------------------------------------------------ checks
+    - name: Check the source checkout
+      ansible.builtin.stat:
+        path: "{{ ai_triage_src }}/triage/__main__.py"
+      delegate_to: localhost
+      become: false
+      register: src_check
+
+    - name: Stop if ai_triage_src is not a wazuh-ai-triage checkout
+      ansible.builtin.assert:
+        that: src_check.stat.exists
+        fail_msg: "ai_triage_src='{{ ai_triage_src }}' is not a checkout of the wazuh-ai-triage repo"
+
+    - name: Python 3.10+ on the server (the service needs nothing else)
+      ansible.builtin.command: /usr/bin/python3 -c "import sys; assert sys.version_info >= (3, 10), sys.version"
+      changed_when: false
+
+    - name: Check that the Wazuh server is deployed (indexer CA present)
+      ansible.builtin.stat:
+        path: "{{ ca_src }}"
+      register: ca_check
+
+    - name: Stop if the Wazuh server is not deployed yet
+      ansible.builtin.assert:
+        that: ca_check.stat.exists
+        fail_msg: "{{ ca_src }} not found - deploy the Wazuh server first (deploy-wazuh-server)"
+
+    # ------------------------------------------------------------------ service account + folders
+    - name: Service group
+      ansible.builtin.group:
+        name: "{{ svc_user }}"
+        system: true
+
+    - name: Service user (no login, no home)
+      ansible.builtin.user:
+        name: "{{ svc_user }}"
+        group: "{{ svc_user }}"
+        system: true
+        shell: /usr/sbin/nologin
+        home: /nonexistent
+        create_home: false
+
+    - name: Folders
+      ansible.builtin.file:
+        path: "{{ item.path }}"
+        state: directory
+        owner: root
+        group: "{{ item.group }}"
+        mode: "{{ item.mode }}"
+      loop:
+        - { path: "{{ app_dir }}/releases", group: root, mode: "0755" }
+        - { path: "{{ conf_dir }}", group: "{{ svc_user }}", mode: "0750" }
+
+    # ------------------------------------------------------------------ code (one folder per version, then switch)
+    - name: Pack the code on the Jenkins VM
+      ansible.builtin.command: tar -czf "{{ tarball }}" -C "{{ ai_triage_src }}" triage deploy
+      delegate_to: localhost
+      become: false
+      changed_when: false
+
+    - name: Release folder
+      ansible.builtin.file:
+        path: "{{ release_dir }}"
+        state: directory
+        owner: root
+        group: root
+        mode: "0755"
+
+    - name: Unpack the code (a version is a commit id, so an existing release is never touched again)
+      ansible.builtin.unarchive:
+        src: "{{ tarball }}"
+        dest: "{{ release_dir }}"
+        owner: root
+        group: root
+        creates: "{{ release_dir }}/triage/__main__.py"
+
+    - name: Code readable by the service, writable by root only
+      ansible.builtin.command: chmod -R u=rwX,go=rX "{{ release_dir }}"
+      changed_when: false
+
+    - name: Switch "current" to this version
+      ansible.builtin.file:
+        src: "{{ release_dir }}"
+        dest: "{{ app_dir }}/current"
+        state: link
+        force: true
+      notify: Restart wazuh-ai-triage
+
+    - name: Remove the local package
+      ansible.builtin.file:
+        path: "{{ tarball }}"
+        state: absent
+      delegate_to: localhost
+      become: false
+      changed_when: false
+
+    - name: Keep only the last {{ keep_releases }} versions
+      ansible.builtin.shell:
+        cmd: |
+          cd "{{ app_dir }}/releases"
+          ls -1t | grep -vxF "{{ ai_triage_version }}" | tail -n +{{ keep_releases }} | xargs -r rm -rf --
+      changed_when: false
+
+    # ------------------------------------------------------------------ indexer access
+    - name: Lab CA for verifying the indexer certificate (changes after a server CLEAN_INSTALL)
+      ansible.builtin.copy:
+        src: "{{ ca_src }}"
+        remote_src: true
+        dest: "{{ conf_dir }}/root-ca.pem"
+        owner: root
+        group: root
+        mode: "0644"
+      notify: Restart wazuh-ai-triage
+
+    - name: Generate the indexer password once (stays on this server)
+      ansible.builtin.shell:
+        cmd: |
+          set -e
+          f="{{ conf_dir }}/indexer.pass"
+          if [ ! -s "$f" ]; then
+            umask 077
+            # the prefix guarantees upper, lower, digit and special character (indexer password rules)
+            python3 -c 'import secrets; print("Tr1." + secrets.token_urlsafe(32))' > "$f"
+            echo created
+          fi
+          chown root:{{ svc_user }} "$f"
+          chmod 0640 "$f"
+      register: pass_gen
+      changed_when: "'created' in pass_gen.stdout"
+
+    - name: Read the indexer password
+      ansible.builtin.slurp:
+        src: "{{ conf_dir }}/indexer.pass"
+      register: pass_file
+      no_log: true
+
+    - name: Indexer role ai_triage - read alerts, manage only its own indices
+      ansible.builtin.uri:
+        url: "{{ indexer_url }}/_plugins/_security/api/roles/ai_triage"
+        method: PUT
+        user: "{{ indexer_admin_user }}"
+        password: "{{ indexer_admin_password }}"
+        force_basic_auth: true
+        ca_path: "{{ ca_src }}"
+        body_format: json
+        body:
+          description: "Wazuh AI triage service: read alerts, write incidents"
+          cluster_permissions: [cluster_composite_ops_ro]
+          index_permissions:
+            - { index_patterns: ["wazuh-alerts-*"], allowed_actions: [read] }
+            - { index_patterns: ["ai-triage-*"], allowed_actions: [crud, create_index, manage] }
+        status_code: [200, 201]
+
+    - name: Indexer user ai-triage
+      ansible.builtin.uri:
+        url: "{{ indexer_url }}/_plugins/_security/api/internalusers/ai-triage"
+        method: PUT
+        user: "{{ indexer_admin_user }}"
+        password: "{{ indexer_admin_password }}"
+        force_basic_auth: true
+        ca_path: "{{ ca_src }}"
+        body_format: json
+        body:
+          password: "{{ pass_file.content | b64decode | trim }}"
+          description: "Wazuh AI triage service"
+        status_code: [200, 201]
+      no_log: true
+
+    - name: Give the user the role
+      ansible.builtin.uri:
+        url: "{{ indexer_url }}/_plugins/_security/api/rolesmapping/ai_triage"
+        method: PUT
+        user: "{{ indexer_admin_user }}"
+        password: "{{ indexer_admin_password }}"
+        force_basic_auth: true
+        ca_path: "{{ ca_src }}"
+        body_format: json
+        body:
+          users: [ai-triage]
+        status_code: [200, 201]
+
+    - name: Check that ai-triage can log in
+      ansible.builtin.uri:
+        url: "{{ indexer_url }}/_plugins/_security/authinfo"
+        user: ai-triage
+        password: "{{ pass_file.content | b64decode | trim }}"
+        force_basic_auth: true
+        ca_path: "{{ ca_src }}"
+      no_log: true
+
+    # ------------------------------------------------------------------ settings + service
+    - name: Service settings
+      ansible.builtin.copy:
+        dest: "{{ conf_dir }}/config.json"
+        owner: root
+        group: "{{ svc_user }}"
+        mode: "0640"
+        content: >-
+          {{ {'indexer_url': indexer_url,
+              'indexer_user': 'ai-triage',
+              'indexer_password_file': conf_dir ~ '/indexer.pass',
+              'ca_file': conf_dir ~ '/root-ca.pem'} | combine(triage_settings) | to_nice_json(indent=2) }}
+      notify: Restart wazuh-ai-triage
+
+    - name: Check the settings before (re)starting
+      ansible.builtin.command: /usr/bin/python3 -c "from triage import config; config.load('{{ conf_dir }}/config.json')"
+      args:
+        chdir: "{{ app_dir }}/current"
+      changed_when: false
+
+    - name: systemd unit
+      ansible.builtin.copy:
+        src: "{{ app_dir }}/current/deploy/wazuh-ai-triage.service"
+        remote_src: true
+        dest: /etc/systemd/system/wazuh-ai-triage.service
+        owner: root
+        group: root
+        mode: "0644"
+      notify: Restart wazuh-ai-triage
+      tags: [systemd]
+
+    - name: Enable and start the service
+      ansible.builtin.systemd:
+        name: wazuh-ai-triage
+        enabled: true
+        state: started
+        daemon_reload: true
+      tags: [systemd]
+
+    - name: Apply restarts now
+      ansible.builtin.meta: flush_handlers
+
+    # ------------------------------------------------------------------ health
+    - name: Wait for a successful cycle (heartbeat in ai-triage-state)
+      ansible.builtin.command: /usr/bin/python3 -m triage --config "{{ conf_dir }}/config.json" --status --max-age 180
+      args:
+        chdir: "{{ app_dir }}/current"
+      register: health
+      retries: 12
+      delay: 10
+      until: health.rc == 0
+      changed_when: false
+
+    - name: Service status
+      ansible.builtin.debug:
+        msg: "{{ health.stdout | from_json }}"
+
+  handlers:
+    - name: Restart wazuh-ai-triage
+      ansible.builtin.systemd:
+        name: wazuh-ai-triage
+        state: restarted
+        daemon_reload: true
+      tags: [systemd]

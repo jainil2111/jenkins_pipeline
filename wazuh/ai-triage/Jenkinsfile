@@ -1,0 +1,128 @@
+// Deploys the Wazuh AI triage service (repo wazuh-ai-triage) on the Wazuh server: test -> deploy -> health.
+// Jenkins job: deploy-ai-triage   |   Script Path: wazuh/ai-triage/Jenkinsfile
+// Version: the wazuh-ai-triage commit pinned in wazuh-platform (or AI_TRIAGE_REF to try a branch).
+// Needs: the Wazuh server deployed first; credential "deploy-ssh-key" (as deploy-wazuh-server).
+pipeline {
+    agent { label 'built-in' }     // Ansible lives on the Jenkins VM
+
+    parameters {
+        string(name: 'WAZUH_SERVER_IP', defaultValue: '192.168.11.21', description: 'IP of the Wazuh server VM')
+        string(name: 'PLATFORM_REF',    defaultValue: 'main', description: 'wazuh-platform branch/commit: decides which wazuh-ai-triage commit is deployed')
+        string(name: 'AI_TRIAGE_REF',   defaultValue: '',     description: 'Optional: branch/commit of wazuh-ai-triage instead of the pinned one (for trying changes)')
+    }
+
+    options {
+        timestamps()
+        timeout(time: 20, unit: 'MINUTES')
+        disableConcurrentBuilds()
+    }
+
+    environment {
+        P_SERVER_IP                    = "${params.WAZUH_SERVER_IP ?: '192.168.11.21'}"
+        P_PLATFORM_REF                 = "${params.PLATFORM_REF ?: 'main'}"
+        P_AI_TRIAGE_REF                = "${params.AI_TRIAGE_REF ?: ''}"
+        ANSIBLE_HOST_KEY_CHECKING      = 'False'   // lab convenience
+        ANSIBLE_CALLBACK_RESULT_FORMAT = 'yaml'
+        ANSIBLE_TIMEOUT                = '30'
+        ANSIBLE_PIPELINING             = 'True'
+        ANSIBLE_SSH_ARGS               = '-C -o ControlMaster=auto -o ControlPersist=60s -o ServerAliveInterval=10 -o ServerAliveCountMax=3 -o GSSAPIAuthentication=no'
+        ANSIBLE_SSH_CONTROL_PATH_DIR   = "/tmp/ansible-cp-${env.BUILD_TAG}"
+        INVENTORY                      = 'wazuh/ansible/inventory-ai-triage.ini'
+        PLATFORM_URL                   = 'https://github.com/jainil2111/wazuh-platform.git'
+        DEFAULT_URL                    = 'https://github.com/jainil2111/wazuh-ai-triage.git'
+    }
+
+    stages {
+        stage('Resolve version') {
+            steps {
+                sh '''
+                    set -e
+                    rm -rf platform && git clone --quiet "$PLATFORM_URL" platform
+                    cd platform && git checkout --quiet "$P_PLATFORM_REF"
+                    URL="$(git config -f .gitmodules submodule.wazuh-ai-triage.url || echo "$DEFAULT_URL")"
+                    SHA="$(git ls-tree HEAD wazuh-ai-triage | awk '{print $3}')"
+                    if [ -n "$P_AI_TRIAGE_REF" ]; then
+                        REF="$P_AI_TRIAGE_REF"; echo "OVERRIDE: wazuh-ai-triage ref '$REF'"
+                    elif [ -n "$SHA" ]; then
+                        REF="$SHA"; echo "PINNED: wazuh-ai-triage @ $(echo "$SHA" | cut -c1-10)"
+                    else
+                        echo "wazuh-ai-triage is not pinned in wazuh-platform ($P_PLATFORM_REF)."
+                        echo "Add it as a submodule there, or set AI_TRIAGE_REF (e.g. main) to deploy a branch."
+                        exit 1
+                    fi
+                    echo "$URL" > ../ai-triage.url
+                    echo "$REF" > ../ai-triage.ref
+                '''
+            }
+        }
+
+        stage('Fetch source') {
+            steps {
+                sh '''
+                    set -e
+                    rm -rf ai-triage-src && mkdir ai-triage-src && cd ai-triage-src
+                    git init --quiet
+                    git remote add origin "$(cat ../ai-triage.url)"
+                    git fetch --quiet --depth 1 origin "$(cat ../ai-triage.ref)"
+                    git checkout --quiet --force FETCH_HEAD
+                    git rev-parse --short=10 HEAD > ../ai-triage.version
+                    echo "wazuh-ai-triage @ $(cat ../ai-triage.version): $(git log -1 --format=%s)"
+                '''
+            }
+        }
+
+        stage('Unit tests') {
+            steps {
+                // Same Python as the server (Ubuntu 24.04); no packages needed
+                sh 'cd ai-triage-src && python3 --version && python3 -m unittest discover -s tests -v'
+            }
+        }
+
+        stage('Generate inventory') {
+            steps {
+                writeFile file: env.INVENTORY, text: """\
+[wazuh_server]
+wazuh-server ansible_host=${env.P_SERVER_IP}
+
+[all:vars]
+ansible_python_interpreter=/usr/bin/python3
+"""
+                sh 'cat "$INVENTORY"'
+            }
+        }
+
+        stage('Connectivity check') {
+            steps {
+                withCredentials([sshUserPrivateKey(credentialsId: 'deploy-ssh-key',
+                                                   keyFileVariable: 'SSH_KEY',
+                                                   usernameVariable: 'SSH_USER')]) {
+                    sh 'ansible all -i "$INVENTORY" -u "$SSH_USER" --private-key "$SSH_KEY" -b -m command -a "whoami"'
+                }
+            }
+        }
+
+        stage('Deploy + health check') {
+            steps {
+                withCredentials([sshUserPrivateKey(credentialsId: 'deploy-ssh-key',
+                                                   keyFileVariable: 'SSH_KEY',
+                                                   usernameVariable: 'SSH_USER')]) {
+                    sh '''
+                        ansible-playbook -i "$INVENTORY" wazuh/ansible/ai-triage.yml \
+                          -u "$SSH_USER" --private-key "$SSH_KEY" \
+                          -e ai_triage_src="$WORKSPACE/ai-triage-src" \
+                          -e ai_triage_version="$(cat ai-triage.version)"
+                    '''
+                }
+            }
+        }
+    }
+
+    post {
+        always {
+            sh 'rm -rf "$ANSIBLE_SSH_CONTROL_PATH_DIR" || true'
+        }
+        success {
+            echo "AI triage running on ${env.P_SERVER_IP}. Check on the server: sudo systemctl status wazuh-ai-triage ; sudo journalctl -u wazuh-ai-triage -n 20"
+        }
+    }
+}
