@@ -183,9 +183,9 @@ index fbccbce..f4d2885 100644
 +
 +# -----------------------------------------------------------------------------
 +
-+# Lab: fast xz level (~8x faster than the default, deb ~35% bigger)
++# Lab: zstd -3 (~7x faster than xz -1, deb ~10% bigger); xz -1 if this dpkg-deb has no zstd
 +override_dh_builddeb:
-+	dh_builddeb -- -Zxz -z1
++	dh_builddeb -- $$(dpkg-deb --help | grep -q zstd && echo -Zzstd -z3 || echo -Zxz -z1)
  
  # -----------------------------------------------------------------------------
  

@@ -1,7 +1,8 @@
 // Deploys the Wazuh AI triage service (repo wazuh-ai-triage) on the Wazuh server: test -> deploy -> health.
 // Jenkins job: deploy-ai-triage   |   Script Path: wazuh/ai-triage/Jenkinsfile
 // Version: the wazuh-ai-triage commit pinned in wazuh-platform (or AI_TRIAGE_REF to try a branch).
-// Needs: the Wazuh server deployed first; credential "deploy-ssh-key" (as deploy-wazuh-server).
+// Needs: the Wazuh server deployed first; credential "deploy-ssh-key" (as deploy-wazuh-server);
+//        for AI verdicts the credential "llm-key-groq" (Secret text: the Groq API key).
 pipeline {
     agent { label 'built-in' }     // Ansible lives on the Jenkins VM
 
@@ -9,6 +10,9 @@ pipeline {
         string(name: 'WAZUH_SERVER_IP', defaultValue: '192.168.11.21', description: 'IP of the Wazuh server VM')
         string(name: 'PLATFORM_REF',    defaultValue: 'main', description: 'wazuh-platform branch/commit: decides which wazuh-ai-triage commit is deployed')
         string(name: 'AI_TRIAGE_REF',   defaultValue: '',     description: 'Optional: branch/commit of wazuh-ai-triage instead of the pinned one (for trying changes)')
+        booleanParam(name: 'LLM_ENABLED', defaultValue: true, description: 'AI verdicts (needs the Jenkins credential llm-key-groq). Off = alerts are only grouped.')
+        string(name: 'LLM_ANALYST_MODEL', defaultValue: 'openai/gpt-oss-120b', description: 'Model that judges each incident')
+        string(name: 'LLM_JUDGE_MODEL',   defaultValue: 'openai/gpt-oss-20b',  description: 'Model that checks the analyst (a different model = a second opinion and a second free-plan budget)')
     }
 
     options {
@@ -21,6 +25,9 @@ pipeline {
         P_SERVER_IP                    = "${params.WAZUH_SERVER_IP ?: '192.168.11.21'}"
         P_PLATFORM_REF                 = "${params.PLATFORM_REF ?: 'main'}"
         P_AI_TRIAGE_REF                = "${params.AI_TRIAGE_REF ?: ''}"
+        P_LLM_ENABLED                  = "${params.LLM_ENABLED == null ? true : params.LLM_ENABLED}"
+        P_LLM_ANALYST_MODEL            = "${params.LLM_ANALYST_MODEL ?: 'openai/gpt-oss-120b'}"
+        P_LLM_JUDGE_MODEL              = "${params.LLM_JUDGE_MODEL ?: 'openai/gpt-oss-20b'}"
         ANSIBLE_HOST_KEY_CHECKING      = 'False'   // lab convenience
         ANSIBLE_CALLBACK_RESULT_FORMAT = 'yaml'
         ANSIBLE_TIMEOUT                = '30'
@@ -103,15 +110,29 @@ ansible_python_interpreter=/usr/bin/python3
 
         stage('Deploy + health check') {
             steps {
-                withCredentials([sshUserPrivateKey(credentialsId: 'deploy-ssh-key',
+                script {
+                    // Non-secret settings as a JSON file (exact types, no shell quoting); the key is NOT in it
+                    writeFile file: 'ai-triage-vars.json', text: groovy.json.JsonOutput.toJson([
+                        ai_triage_src    : "${env.WORKSPACE}/ai-triage-src".toString(),
+                        llm_enabled      : env.P_LLM_ENABLED == 'true',
+                        llm_analyst_model: env.P_LLM_ANALYST_MODEL,
+                        llm_judge_model  : env.P_LLM_JUDGE_MODEL,
+                    ])
+                    def creds = [sshUserPrivateKey(credentialsId: 'deploy-ssh-key',
                                                    keyFileVariable: 'SSH_KEY',
-                                                   usernameVariable: 'SSH_USER')]) {
-                    sh '''
-                        ansible-playbook -i "$INVENTORY" wazuh/ansible/ai-triage.yml \
-                          -u "$SSH_USER" --private-key "$SSH_KEY" \
-                          -e ai_triage_src="$WORKSPACE/ai-triage-src" \
-                          -e ai_triage_version="$(cat ai-triage.version)"
-                    '''
+                                                   usernameVariable: 'SSH_USER')]
+                    if (env.P_LLM_ENABLED == 'true') {
+                        // only as an environment variable of this step; Ansible reads it with a lookup
+                        creds << string(credentialsId: 'llm-key-groq', variable: 'LLM_API_KEY')
+                    }
+                    withCredentials(creds) {
+                        sh '''
+                            ansible-playbook -i "$INVENTORY" wazuh/ansible/ai-triage.yml \
+                              -u "$SSH_USER" --private-key "$SSH_KEY" \
+                              -e @ai-triage-vars.json \
+                              -e ai_triage_version="$(cat ai-triage.version)"
+                        '''
+                    }
                 }
             }
         }
@@ -119,7 +140,7 @@ ansible_python_interpreter=/usr/bin/python3
 
     post {
         always {
-            sh 'rm -rf "$ANSIBLE_SSH_CONTROL_PATH_DIR" || true'
+            sh 'rm -rf "$ANSIBLE_SSH_CONTROL_PATH_DIR" ai-triage-vars.json || true'
         }
         success {
             echo "AI triage running on ${env.P_SERVER_IP}. Check on the server: sudo systemctl status wazuh-ai-triage ; sudo journalctl -u wazuh-ai-triage -n 20"

@@ -6,6 +6,7 @@
 #   /etc/wazuh-ai-triage/config.json           settings            (root:wazuh-ai-triage 0640)
 #   /etc/wazuh-ai-triage/indexer.pass          indexer password    (generated here once; never leaves the server)
 #   /etc/wazuh-ai-triage/root-ca.pem           lab CA, to verify the indexer's certificate
+#   /etc/wazuh-ai-triage/llm.key               LLM API key (root:wazuh-ai-triage 0640; only when llm_enabled)
 #
 # Indexer access: user "ai-triage" with role "ai_triage" = read wazuh-alerts-*, manage ai-triage-* - nothing else.
 # Re-running after a CLEAN_INSTALL of the server recreates the user/role and picks up the new CA.
@@ -14,6 +15,10 @@
 #   ai_triage_src       local checkout of the wazuh-ai-triage repo (on the Jenkins VM)
 #   ai_triage_version   release name, e.g. the short commit id
 #   triage_settings     optional overrides of the service settings, e.g. {"min_level": 10}
+#   llm_enabled         true = AI verdicts on (needs the key); false = grouping only, key file removed
+#   llm_analyst_model / llm_judge_model   model names at the LLM provider (Groq by default)
+#   LLM_API_KEY         environment variable on the Jenkins VM (from the Jenkins credential llm-key-groq);
+#                       read with a lookup, never on a command line, never logged
 ---
 - name: Deploy the Wazuh AI triage service
   hosts: wazuh_server
@@ -31,6 +36,22 @@
     ai_triage_src: ""
     ai_triage_version: manual
     triage_settings: {}
+    llm_enabled: false
+    llm_analyst_model: openai/gpt-oss-120b
+    llm_judge_model: openai/gpt-oss-20b
+    llm_api_key: "{{ lookup('ansible.builtin.env', 'LLM_API_KEY') }}"
+    # Lab defaults; triage_settings overrides any of them (merged recursively)
+    lab_settings:
+      exclude_groups: [sca]          # compliance scan results (SCA) are findings, not attacks: not triaged
+      llm:
+        enabled: "{{ llm_enabled | bool }}"
+        base_url: https://api.groq.com/openai/v1
+        api_key_file: /etc/wazuh-ai-triage/llm.key
+        force_ipv4: true             # IPv6 is broken in the lab network
+        analyst: { model: "{{ llm_analyst_model }}" }
+        judge: { model: "{{ llm_judge_model }}" }
+        known_entities:
+          wazuh-ai-triage: "service account created by the lab's AI triage deployment (deploy-ai-triage job)"
     svc_user: wazuh-ai-triage
     app_dir: /opt/wazuh-ai-triage
     conf_dir: /etc/wazuh-ai-triage
@@ -229,6 +250,32 @@
         ca_path: "{{ ca_src }}"
       no_log: true
 
+    # ------------------------------------------------------------------ LLM key
+    - name: Stop if AI verdicts are on but no key was given
+      ansible.builtin.assert:
+        that: (llm_api_key | default('') | trim | length) > 0
+        fail_msg: "llm_enabled is true but LLM_API_KEY is empty - add the Jenkins credential llm-key-groq (Secret text)"
+        quiet: true
+      when: llm_enabled | bool       # the assertion shows the expression, never the key's value
+
+    - name: LLM API key (readable by the service only)
+      ansible.builtin.copy:
+        dest: "{{ conf_dir }}/llm.key"
+        content: "{{ llm_api_key | trim }}\n"
+        owner: root
+        group: "{{ svc_user }}"
+        mode: "0640"
+      when: llm_enabled | bool
+      no_log: true
+      notify: Restart wazuh-ai-triage
+
+    - name: No key left behind when AI verdicts are off
+      ansible.builtin.file:
+        path: "{{ conf_dir }}/llm.key"
+        state: absent
+      when: not (llm_enabled | bool)
+      notify: Restart wazuh-ai-triage
+
     # ------------------------------------------------------------------ settings + service
     - name: Service settings
       ansible.builtin.copy:
@@ -240,7 +287,8 @@
           {{ {'indexer_url': indexer_url,
               'indexer_user': 'ai-triage',
               'indexer_password_file': conf_dir ~ '/indexer.pass',
-              'ca_file': conf_dir ~ '/root-ca.pem'} | combine(triage_settings) | to_nice_json(indent=2) }}
+              'ca_file': conf_dir ~ '/root-ca.pem'}
+             | combine(lab_settings, triage_settings, recursive=true) | to_nice_json(indent=2) }}
       notify: Restart wazuh-ai-triage
 
     - name: Check the settings before (re)starting
@@ -272,12 +320,24 @@
       ansible.builtin.meta: flush_handlers
 
     # ------------------------------------------------------------------ health
+    - name: Check the LLM key and models (lists the models; no tokens are spent)
+      ansible.builtin.command: /usr/bin/python3 -m triage --config "{{ conf_dir }}/config.json" --llm-check
+      args:
+        chdir: "{{ app_dir }}/current"
+      register: llm_check
+      retries: 3
+      delay: 5
+      until: llm_check.rc == 0
+      changed_when: false
+      when: llm_enabled | bool
+
     - name: Wait for a successful cycle (heartbeat in ai-triage-state)
-      ansible.builtin.command: /usr/bin/python3 -m triage --config "{{ conf_dir }}/config.json" --status --max-age 180
+      # a cycle with AI analysis can take up to ~4 minutes in the worst case (slow API, retries)
+      ansible.builtin.command: /usr/bin/python3 -m triage --config "{{ conf_dir }}/config.json" --status --max-age 300
       args:
         chdir: "{{ app_dir }}/current"
       register: health
-      retries: 12
+      retries: 18
       delay: 10
       until: health.rc == 0
       changed_when: false

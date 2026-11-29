@@ -1,7 +1,9 @@
-// One click: build YOUR Wazuh from the pinned forks -> deploy server -> deploy agent -> health check.
+// One click: build YOUR Wazuh from the pinned forks -> deploy server -> deploy agent -> AI triage -> health check.
 // Jenkins job: wazuh-full-deploy   |   Script Path: wazuh/full-deploy/Jenkinsfile
-// Only orchestrates the existing jobs (build-wazuh, deploy-wazuh-server, deploy-wazuh-agent).
-// Deploys only when the build produced new packages, unless FORCE_DEPLOY is ticked.
+// Only orchestrates the existing jobs (build-wazuh, deploy-wazuh-server, deploy-wazuh-agent, deploy-ai-triage).
+// Deploys server/agent only when the build produced new packages, unless FORCE_DEPLOY is ticked.
+// The AI triage service is deployed every run (fast, changes nothing when its version and settings are the same,
+// and after a CLEAN_INSTALL it recreates its indexer user).
 
 pipeline {
     agent none      // holds no executor while waiting on the other jobs (avoids deadlock on a 1-executor node)
@@ -16,6 +18,9 @@ pipeline {
         string(name: 'BUILD_JOB',  defaultValue: 'build-wazuh',         description: 'Name of the build job')
         string(name: 'SERVER_JOB', defaultValue: 'deploy-wazuh-server', description: 'Name of the server deploy job')
         string(name: 'AGENT_JOB',  defaultValue: 'deploy-wazuh-agent',  description: 'Name of the agent deploy job')
+        booleanParam(name: 'DEPLOY_AI_TRIAGE', defaultValue: true, description: 'Also deploy the AI triage service (version pinned in wazuh-platform)')
+        booleanParam(name: 'LLM_ENABLED',      defaultValue: true, description: 'AI verdicts on (needs the Jenkins credential llm-key-groq)')
+        string(name: 'AI_TRIAGE_JOB', defaultValue: 'deploy-ai-triage', description: 'Name of the AI triage deploy job')
     }
 
     options {
@@ -33,6 +38,9 @@ pipeline {
         P_BUILD_JOB    = "${params.BUILD_JOB       ?: 'build-wazuh'}"
         P_SERVER_JOB   = "${params.SERVER_JOB      ?: 'deploy-wazuh-server'}"
         P_AGENT_JOB    = "${params.AGENT_JOB       ?: 'deploy-wazuh-agent'}"
+        P_AI_JOB       = "${params.AI_TRIAGE_JOB   ?: 'deploy-ai-triage'}"
+        P_DEPLOY_AI    = "${params.DEPLOY_AI_TRIAGE == null ? true : params.DEPLOY_AI_TRIAGE}"
+        P_LLM_ENABLED  = "${params.LLM_ENABLED == null ? true : params.LLM_ENABLED}"
     }
 
     stages {
@@ -68,6 +76,18 @@ pipeline {
                     string(name: 'WAZUH_SERVER_IP', value: env.P_SERVER_IP),
                     string(name: 'WAZUH_AGENT_IP',  value: env.P_AGENT_IP),
                     string(name: 'AGENT_NAME',      value: env.P_AGENT_NAME)
+                ]
+            }
+        }
+
+        // After the server (needs its indexer); independent of whether new packages were built
+        stage('Deploy AI triage') {
+            when { expression { env.P_DEPLOY_AI == 'true' } }
+            steps {
+                build job: env.P_AI_JOB, wait: true, propagate: true, parameters: [
+                    string(name: 'WAZUH_SERVER_IP', value: env.P_SERVER_IP),
+                    string(name: 'PLATFORM_REF',    value: env.P_PLATFORM_REF),
+                    booleanParam(name: 'LLM_ENABLED', value: env.P_LLM_ENABLED == 'true')
                 ]
             }
         }
